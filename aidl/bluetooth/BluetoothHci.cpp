@@ -58,19 +58,25 @@ class BluetoothDeathRecipient {
 
     void UnlinkToDeath(const std::shared_ptr<IBluetoothHciCallbacks>& cb) {
         LOG_ALWAYS_FATAL_IF(cb != mCb, "Unable to unlink mismatched pointers");
+        if (mCb != nullptr && clientDeathRecipient_ != nullptr) {
+            AIBinder_unlinkToDeath(mCb->asBinder().get(), clientDeathRecipient_, this /* cookie */);
+            AIBinder_DeathRecipient_delete(clientDeathRecipient_);
+            clientDeathRecipient_ = nullptr;
+        }
+        mCb = nullptr;
     }
 
     void serviceDied() {
-        if (mCb != nullptr && !AIBinder_isAlive(mCb->asBinder().get())) {
-            ALOGE("Bluetooth remote service has died");
-        } else {
-            ALOGE("BluetoothDeathRecipient::serviceDied called but service not dead");
-            return;
-        }
+        ALOGI("BluetoothDeathRecipient::serviceDied: client died, resetting HAL");
         {
             std::lock_guard<std::mutex> guard(mHasDiedMutex);
             has_died_ = true;
         }
+        if (clientDeathRecipient_ != nullptr) {
+            AIBinder_DeathRecipient_delete(clientDeathRecipient_);
+            clientDeathRecipient_ = nullptr;
+        }
+        mCb = nullptr;
         mHci->close();
     }
     BluetoothHci* mHci;
@@ -108,16 +114,17 @@ ndk::ScopedAStatus BluetoothHci::initialize(const std::shared_ptr<IBluetoothHciC
         std::lock_guard<std::mutex> guard(mStateMutex);
         if (mState != HalState::READY) {
             old_state = mState;
-        } else {
-            mState = HalState::INITIALIZING;
         }
+        mState = HalState::INITIALIZING;
     }
 
     if (old_state != HalState::READY) {
-        ALOGE("initialize: Unexpected State %d", static_cast<int>(old_state));
+        ALOGW("initialize: was in state %d, cleaning up first", static_cast<int>(old_state));
         close();
-        cb->initializationComplete(Status::ALREADY_INITIALIZED);
-        return ndk::ScopedAStatus::ok();
+        {
+            std::lock_guard<std::mutex> guard(mStateMutex);
+            mState = HalState::INITIALIZING;
+        }
     }
 
     bool rc = VendorInterface::Initialize(
@@ -128,9 +135,20 @@ ndk::ScopedAStatus BluetoothHci::initialize(const std::shared_ptr<IBluetoothHciC
             [](const std::vector<uint8_t>&) { LOG_ALWAYS_FATAL("Unexpected command!"); },
             [cb](const std::vector<uint8_t>& raw_acl) { cb->aclDataReceived(raw_acl); },
             [cb](const std::vector<uint8_t>& raw_sco) { cb->scoDataReceived(raw_sco); },
-            [cb](const std::vector<uint8_t>& raw_event) { cb->hciEventReceived(raw_event); },
+            [cb](std::vector<uint8_t> raw_event) {
+                if (raw_event.size() >= 25 && raw_event[0] == 0x0e &&
+                    raw_event[3] == 0x02 && raw_event[4] == 0x10 && raw_event[5] == 0x00) {
+                    raw_event[24] &= ~0x0C;
+                }
+                if (raw_event.size() >= 6 && raw_event[0] == 0x0f &&
+                    raw_event[4] == 0x5a && raw_event[5] == 0x0c) {
+                    uint8_t num_pkts = raw_event[3];
+                    raw_event = {0x0e, 0x04, num_pkts, 0x5a, 0x0c, 0x01};
+                }
+                cb->hciEventReceived(raw_event);
+            },
             [cb](const std::vector<uint8_t>& raw_iso) { cb->isoDataReceived(raw_iso); },
-            [this]() { ALOGI("HCI socket device disconnected"); });
+            []() { ALOGI("HCI socket device disconnected"); });
     if (!rc) {
         ALOGE("VendorInterface::Initialize failed");
         VendorInterface::Shutdown();
@@ -142,6 +160,9 @@ ndk::ScopedAStatus BluetoothHci::initialize(const std::shared_ptr<IBluetoothHciC
     }
 
     mCb = cb;
+    if (mDeathRecipient != nullptr) {
+        mDeathRecipient->LinkToDeath(cb);
+    }
     {
         std::lock_guard<std::mutex> guard(mStateMutex);
         mState = HalState::ONE_CLIENT;
@@ -161,6 +182,10 @@ ndk::ScopedAStatus BluetoothHci::close() {
             return ndk::ScopedAStatus::ok();
         }
         mState = HalState::CLOSING;
+    }
+    if (mCb != nullptr && mDeathRecipient != nullptr) {
+        mDeathRecipient->UnlinkToDeath(mCb);
+        mCb = nullptr;
     }
     ALOGI("%s: HalState set moving to CLOSING", __func__);
     VendorInterface::Shutdown();
